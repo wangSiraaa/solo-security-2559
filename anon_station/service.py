@@ -195,6 +195,7 @@ def _slot_view(slot: Dict[str, Any], cabinet: Dict[str, Any]) -> Dict[str, Any]:
         "delivered": "已交付成件",
         "expired": "预约已过期",
         "abandoned": "半件已逾期",
+        "suspended": "计划停柜被停止",
     }
     return {
         "slot": index,
@@ -231,17 +232,25 @@ def inspect_cabinet(store: Store, slot_filter: int | None = None) -> Dict[str, A
     counts: Dict[str, int] = {}
     for view in (_slot_view(slot, cabinet) for slot in cabinet["slots"]):
         counts[view["state"]] = counts.get(view["state"], 0) + 1
-    return {
+    result: Dict[str, Any] = {
         "ok": True,
         "now": ts,
         "now_iso": iso(ts),
         "state_directory": str(store.root),
+        "role": config.get("role", "intake"),
         "policy": config["policy"],
         "slots_count": int(config["slots"]),
         "counts": counts,
         "slots": slots,
         "orders": list(cabinet["orders"].values()),
+        "suspensions": list(cabinet.get("suspensions", [])),
     }
+    if config.get("role") == "reissue":
+        result["point"] = config.get("point")
+        result["reissue_quota"] = int(config.get("reissue_quota", 0))
+        result["quota_used"] = int(cabinet.get("quota_used", 0))
+        result["redemptions"] = list(cabinet.get("redemptions", []))
+    return result
 
 
 # ---------------------------------------------------------------------------

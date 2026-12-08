@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, Tuple
 
-from . import __version__, service
+from . import __version__, reissue, service
 from .channels import perform_roundtrip
 from .errors import StationError, ValidationError
 from .store import Store
@@ -67,6 +67,12 @@ def build_parser():
     init.add_argument("--reservation-ttl", type=int, default=3600, dest="reservation_ttl")
     init.add_argument("--partial-ttl", type=int, default=86400, dest="partial_ttl")
     init.add_argument("--witness-ttl", type=int, default=600, dest="witness_ttl")
+    init.add_argument(
+        "--reissue-points",
+        default="",
+        help="comma-separated point ids authorized to redeem recovery credentials",
+    )
+    init.add_argument("--recovery-ttl", type=int, default=604800, dest="recovery_ttl")
     init.add_argument("--force", action="store_true")
 
     rt = sub.add_parser("roundtrip", help="perform a local simulated channel round trip")
@@ -121,6 +127,85 @@ def build_parser():
     reap = sub.add_parser("reap", help="release reservations/half items past their explicit TTL")
     _add_state(reap)
 
+    suspend = sub.add_parser(
+        "suspend", help="publish a planned maintenance stop and halt active orders"
+    )
+    _add_state(suspend)
+    suspend.add_argument("--reason", required=True)
+    suspend.add_argument("--note", default=None)
+
+    assess = sub.add_parser(
+        "assess",
+        help="reconstruct whether a suspension-stopped order is owed a reissue; "
+        "optionally issue the narrow signed recovery credential",
+    )
+    _add_state(assess)
+    assess.add_argument("--ticket")
+    assess.add_argument("--ticket-file", dest="ticket_file")
+    assess.add_argument("--credential-out", dest="credential_out")
+
+    grant = sub.add_parser(
+        "grant-support", help="issue a signed support authorization for one reissue point"
+    )
+    _add_state(grant)
+    grant.add_argument("--point", required=True)
+    grant.add_argument("--suspension", required=True, dest="suspension_id")
+    grant.add_argument("--out")
+
+    revoke = sub.add_parser(
+        "revoke-support", help="issue a signed revocation of a point's support grant"
+    )
+    _add_state(revoke)
+    revoke.add_argument("--point", required=True)
+    revoke.add_argument("--suspension", required=True, dest="suspension_id")
+    revoke.add_argument("--grant-id", dest="grant_id", default=None)
+    revoke.add_argument("--out")
+
+    record = sub.add_parser(
+        "record-redemption",
+        help="merge a reissue point's signed redemption receipt into this cabinet",
+    )
+    _add_state(record)
+    record.add_argument("--receipt-file", required=True, dest="receipt_file")
+
+    rinit = sub.add_parser("reissue-init", help="initialize a reissue station directory")
+    _add_state(rinit)
+    rinit.add_argument("--point", required=True)
+    rinit.add_argument("--quota", required=True, type=int)
+    rinit.add_argument("--issuer-key", required=True, dest="issuer_key")
+    rinit.add_argument("--slots", type=int, default=1)
+    rinit.add_argument("--reservation-ttl", type=int, default=3600, dest="reservation_ttl")
+    rinit.add_argument("--partial-ttl", type=int, default=86400, dest="partial_ttl")
+    rinit.add_argument("--witness-ttl", type=int, default=600, dest="witness_ttl")
+    rinit.add_argument("--force", action="store_true")
+
+    igrant = sub.add_parser("import-grant", help="station: import a signed support grant")
+    _add_state(igrant)
+    igrant.add_argument("--grant-file", required=True, dest="grant_file")
+
+    irevoke = sub.add_parser(
+        "import-revocation", help="station: import a signed support revocation"
+    )
+    _add_state(irevoke)
+    irevoke.add_argument("--revocation-file", required=True, dest="revocation_file")
+
+    redeem = sub.add_parser(
+        "redeem",
+        help="station: check the credential once, restore the submission right, "
+        "and deduct one share of this shift's quota",
+    )
+    _add_state(redeem)
+    redeem.add_argument("--ticket")
+    redeem.add_argument("--ticket-file", dest="ticket_file")
+    redeem.add_argument("--credential-file", required=True, dest="credential_file")
+    redeem.add_argument("--witness", required=True)
+    redeem.add_argument("--receipt-out", dest="receipt_out")
+
+    view = sub.add_parser("claimant-view", help="station: the claimant's own narrow view")
+    _add_state(view)
+    view.add_argument("--ticket")
+    view.add_argument("--ticket-file", dest="ticket_file")
+
     for name in ("inspect", "status"):
         inspect = sub.add_parser(name, help="inspect slots and orders")
         _add_state(inspect)
@@ -141,6 +226,17 @@ def format_inspect(payload: Dict[str, Any]) -> str:
         f"counts={json.dumps(payload['counts'], ensure_ascii=False, sort_keys=True)}",
         "",
     ]
+    if payload.get("role") == "reissue":
+        lines.insert(
+            1,
+            f"role=reissue point={payload.get('point')} "
+            f"quota={payload.get('quota_used')}/{payload.get('reissue_quota')}",
+        )
+    for suspension in payload.get("suspensions", []):
+        lines.append(
+            f"suspension={suspension['suspension_id']} reason={suspension.get('reason')!r} "
+            f"published_at={suspension.get('published_iso')}"
+        )
     for slot in payload["slots"]:
         if slot["state"] == "empty":
             lines.append(f"[{slot['slot']}] 空格 EMPTY")
@@ -182,6 +278,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.command == "init":
+            points = [
+                item.strip()
+                for item in (args.reissue_points or "").split(",")
+                if item.strip()
+            ]
             Store.initialize(
                 args.state,
                 slots=args.slots,
@@ -189,6 +290,8 @@ def main(argv: list[str] | None = None) -> int:
                 reservation_ttl_seconds=args.reservation_ttl,
                 partial_ttl_seconds=args.partial_ttl,
                 witness_ttl_seconds=args.witness_ttl,
+                reissue_points=points,
+                recovery_ttl_seconds=args.recovery_ttl,
                 force=args.force,
             )
             result = {
@@ -197,7 +300,23 @@ def main(argv: list[str] | None = None) -> int:
                 "state": str(Path(args.state)),
                 "slots": args.slots,
                 "policy": args.policy,
+                "reissue_points": points,
             }
+            _print_json(result)
+            return 0
+
+        if args.command == "reissue-init":
+            result = reissue.init_reissue_station(
+                args.state,
+                point=args.point,
+                quota=args.quota,
+                issuer_key_path=args.issuer_key,
+                slots=args.slots,
+                reservation_ttl_seconds=args.reservation_ttl,
+                partial_ttl_seconds=args.partial_ttl,
+                witness_ttl_seconds=args.witness_ttl,
+                force=args.force,
+            )
             _print_json(result)
             return 0
 
@@ -244,6 +363,41 @@ def main(argv: list[str] | None = None) -> int:
             result = service.clear_slot(store, args.slot, args.operator)
         elif args.command == "reap":
             result = service.reap_now(store)
+        elif args.command == "suspend":
+            result = reissue.suspend_cabinet(store, args.reason, args.note)
+        elif args.command == "assess":
+            creds = _resolve_credentials(args)
+            if not creds["ticket"]:
+                raise ValidationError("a ticket is required for assessment")
+            result = reissue.assess_reissue(store, creds["ticket"], args.credential_out)
+        elif args.command == "grant-support":
+            result = reissue.grant_support(store, args.point, args.suspension_id, args.out)
+        elif args.command == "revoke-support":
+            result = reissue.revoke_support(
+                store, args.point, args.suspension_id, args.grant_id, args.out
+            )
+        elif args.command == "record-redemption":
+            result = reissue.record_redemption(store, args.receipt_file)
+        elif args.command == "import-grant":
+            result = reissue.import_grant(store, args.grant_file)
+        elif args.command == "import-revocation":
+            result = reissue.import_revocation(store, args.revocation_file)
+        elif args.command == "redeem":
+            creds = _resolve_credentials(args)
+            if not creds["ticket"]:
+                raise ValidationError("the original ticket is required for redemption")
+            result = reissue.redeem(
+                store,
+                creds["ticket"],
+                credential_file=args.credential_file,
+                witness_path=args.witness,
+                receipt_out=args.receipt_out,
+            )
+        elif args.command == "claimant-view":
+            creds = _resolve_credentials(args)
+            if not creds["ticket"]:
+                raise ValidationError("a ticket is required for the claimant view")
+            result = reissue.claimant_view(store, creds["ticket"])
         elif args.command in {"inspect", "status"}:
             result = service.inspect_cabinet(store, args.slot)
             if args.json:

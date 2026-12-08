@@ -15,6 +15,8 @@ from .security import load_or_create_key
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "version": 1,
+    # intake: a normal cabinet.  reissue: a reissue station (see reissue.py).
+    "role": "intake",
     # reservation: first accepted question durably holds a slot.
     # onwrite: first question only returns a signed try voucher.
     "policy": "reservation",
@@ -22,6 +24,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "reservation_ttl_seconds": 3600,
     "partial_ttl_seconds": 86400,
     "witness_ttl_seconds": 600,
+    # Points authorized to redeem recovery credentials issued by this cabinet.
+    "reissue_points": [],
+    # Lifetime of a signed recovery credential.
+    "recovery_ttl_seconds": 604800,
 }
 
 
@@ -95,6 +101,8 @@ class Store:
         reservation_ttl_seconds: int = 3600,
         partial_ttl_seconds: int = 86400,
         witness_ttl_seconds: int = 600,
+        reissue_points: list[str] | None = None,
+        recovery_ttl_seconds: int = 604800,
         force: bool = False,
     ) -> "Store":
         if slots < 1:
@@ -120,6 +128,8 @@ class Store:
                 "reservation_ttl_seconds": int(reservation_ttl_seconds),
                 "partial_ttl_seconds": int(partial_ttl_seconds),
                 "witness_ttl_seconds": int(witness_ttl_seconds),
+                "reissue_points": list(reissue_points or []),
+                "recovery_ttl_seconds": int(recovery_ttl_seconds),
             }
         )
         write_json_atomic(store.config_path, config)

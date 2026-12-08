@@ -173,6 +173,56 @@ python3 -m anon_station write --state "$STATE" \
 
 如果另一个请求已在文件锁内先占了唯一格，这里会返回 `FULL_AT_FIRST_SEGMENT`；此前的凭单不是席位。
 
+## 计划停柜后的补办：下一家接件点凭什么给原提交人补办？
+
+**一句话回答：不凭格号，也不凭后来在任者的凭条。** 下一家接件点（补办站）只在三样东西同时成立时才恢复提交权：
+
+1. **本人私下持有的原领位条（ticket）**——证明"来的是原来那位"，格号看起来相同也没有用；
+2. **原柜签发的窄用途恢复凭据（recovery credential）**——入柜端用真实已收段、原持有记录和已公布的维护停柜还原出"应补办"后签发，绑定原单号与 ticket 指纹、列明获准点、单次有效；凭据只带段数与摘要，不带段内容，夜班读不到旧柜明细也能核对；
+3. **本点持有未被收回的对应支援点授权（support grant），且本班承诺份额未用完。**
+
+流程与命令：
+
+```bash
+# 入柜端：公布计划停柜，在办单被停止并释放格子（柜可随后正常接新单）
+python3 -m anon_station suspend --state OLD --reason '秋季计划检修'
+
+# 入柜端：凭本人票还原是否应补办；--credential-out 签发窄凭据（0600）
+#   owed=true  + basis=DELIVERED_SEGMENTS_THEN_STOPPED  已在开柜时间送到而被停止
+#   owed=false + basis=NEVER_ARRIVED                    始终没来
+#   owed=false + basis=NOT_STOPPED_BY_PUBLISHED_SUSPENSION  后来在任者/自然超时等
+python3 -m anon_station assess --state OLD --ticket-file t.json --credential-out cred.json
+
+# 入柜端：签发/收回某个补办点的支援授权（借柜资格）
+python3 -m anon_station grant-support  --state OLD --point night-desk --suspension SUS-XXXX --out grant.json
+python3 -m anon_station revoke-support --state OLD --point night-desk --suspension SUS-XXXX --grant-id GR-XXXX --out revoke.json
+
+# 补办站（独立状态目录；受托密钥，不复制旧柜明细）
+python3 -m anon_station reissue-init --state DESK --point night-desk --quota 1 --issuer-key OLD/gateway.key
+python3 -m anon_station import-grant      --state DESK --grant-file grant.json
+python3 -m anon_station import-revocation --state DESK --revocation-file revoke.json
+
+# 补办站：查一次 → 恢复提交权（真实给位）→ 扣一份份额；回执可合并回旧柜
+python3 -m anon_station redeem --state DESK --ticket-file t.json \
+  --credential-file cred.json --witness w.json --receipt-out receipt.json
+python3 -m anon_station claimant-view --state DESK --ticket-file t.json   # 领取人视图
+python3 -m anon_station record-redemption --state OLD --receipt-file receipt.json  # 跨柜状态合并
+```
+
+兑现后原票继续在补办站写段、签收（"办成后交一页"）。保证与边界：
+
+- 名额只供原来那一次送件：凭据绑定原单号与 ticket 指纹，且**每单只签发一份**；兑现后 `jti` 核销、同单 `ALREADY_RESTORED`，旧票重送不会把机会送给第三方；乙（退柜后合法占用同格号者）`assess` 不得补办，拿甲的凭据也过不了 `CREDENTIAL_TICKET_MISMATCH`。
+- 到错误柜：`WRONG_REISSUE_POINT` 的应答里直接列出可去的获准点名单。
+- 借柜资格被收回：`GRANT_REVOKED`；补发新授权（新 `grant_id`）后同一凭据可兑现。
+- 跨柜状态合并：补办站开出签名兑现回执，旧柜 `record-redemption` 后在 `inspect` 中可见 `reissued` 去向；重复合并幂等。
+- 已知边界：本演示各补办点状态各自独立，跨点的"全局只兑现一次"靠"单份签发 + 回执合并"约束；若同一凭据列多个获准点且被同时兑现，需要点间同步或集中核销才能绝对防重。
+
+运行情景演示（夜班补办全故事线，23 项断言）：
+
+```bash
+python3 demo_reissue.py
+```
+
 ## 测试
 
 ```bash
@@ -188,9 +238,11 @@ anon_station/
 ├── cli.py          # argparse JSON/人类可读命令层
 ├── channels.py     # 本地模拟通道往返见证与核对
 ├── service.py      # 预约、迁移、幂等写段、交付、清格、TTL
+├── reissue.py      # 计划停柜、补办评估/窄凭据、支援授权、补办站兑现与合并
 ├── store.py        # 文件锁、原子 JSON、本地状态初始化
 ├── security.py     # HMAC token、指纹、0600 私钥/领位条
 └── errors.py
 demo.py             # 题目情景的端到端断言演示
+demo_reissue.py     # 计划停柜 → 夜班补办的端到端断言演示
 tests/              # unittest 行为与并发测试
 ```
